@@ -22,6 +22,7 @@ type Project struct {
 	Issues    []forge.Issue
 	FetchedAt time.Time // zero until the first successful fetch
 	Err       string    // last fetch error; PRs and Issues are then stale
+	Truncated bool      // a list hit the forge reader's cap, so PRs, Issues or checks may be incomplete
 }
 
 // InboxItem is something waiting on a human.
@@ -88,10 +89,11 @@ func (b *Board) Refresh(ctx context.Context) {
 }
 
 func (b *Board) refreshRepo(ctx context.Context, repo string) {
-	prs, err := b.forge.OpenPullRequests(ctx, repo)
+	prs, prsTruncated, err := b.forge.OpenPullRequests(ctx, repo)
 	var issues []forge.Issue
+	issuesTruncated := false
 	if err == nil {
-		issues, err = b.forge.OpenIssues(ctx, repo)
+		issues, issuesTruncated, err = b.forge.OpenIssues(ctx, repo)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -100,7 +102,7 @@ func (b *Board) refreshRepo(ctx context.Context, repo string) {
 		p.Err = err.Error()
 		slog.Warn("refresh failed", "repo", repo, "err", err)
 	} else {
-		p = Project{Repo: repo, PRs: prs, Issues: issues, FetchedAt: time.Now()}
+		p = Project{Repo: repo, PRs: prs, Issues: issues, FetchedAt: time.Now(), Truncated: prsTruncated || issuesTruncated}
 	}
 	b.projects[repo] = p
 }

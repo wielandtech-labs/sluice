@@ -1,6 +1,7 @@
 {{define "content"}}
 <h1>{{.Project.Repo}}</h1>
 {{template "stale" .Project}}
+{{if .Project.Truncated}}<p class="meta">{{template "truncated"}} Some lists hit the forge read cap: counts and check states may be incomplete.</p>{{end}}
 <p class="meta">{{if .Project.FetchedAt.IsZero}}Not fetched yet.{{else}}Refreshed {{ago .Project.FetchedAt}}.{{end}}</p>
 
 <h2>Pull requests</h2>
