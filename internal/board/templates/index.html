@@ -10,7 +10,7 @@
   <td class="num">{{with failing .PRs}}<span class="badge failing">{{.}}</span>{{else}}0{{end}}</td>
   <td class="num">{{len .Issues}}</td>
   <td class="num">{{.NeedsHuman}}</td>
-  <td>{{if .Err}}<span class="badge failing" title="{{.Err}}">error</span> {{end}}{{if .FetchedAt.IsZero}}never{{else}}{{ago .FetchedAt}}{{end}}</td>
+  <td>{{if .Err}}<span class="badge failing" title="{{.Err}}">error</span> {{end}}{{if .Truncated}}{{template "truncated"}} {{end}}{{if .FetchedAt.IsZero}}never{{else}}{{ago .FetchedAt}}{{end}}</td>
 </tr>
 {{else}}
 <tr><td colspan="6" class="empty">No projects configured.</td></tr>

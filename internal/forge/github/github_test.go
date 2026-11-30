@@ -45,9 +45,9 @@ func TestOpenPullRequests(t *testing.T) {
 		"/repos/o/r/commits/bbb/status":     `{"statuses":[]}`,
 		"/repos/o/r/pulls/1/reviews":        `[{"user":{"login":"x"},"state":"APPROVED","commit_id":"aaa","author_association":"OWNER"}]`,
 	})
-	prs, err := c.OpenPullRequests(context.Background(), "o/r")
-	if err != nil {
-		t.Fatal(err)
+	prs, truncated, err := c.OpenPullRequests(context.Background(), "o/r")
+	if err != nil || truncated {
+		t.Fatal(truncated, err)
 	}
 	if len(prs) != 2 {
 		t.Fatalf("got %d pull requests", len(prs))
@@ -76,7 +76,7 @@ func TestOpenIssuesSkipsPullRequests(t *testing.T) {
 			{"number":3,"title":"bug","html_url":"https://x/3","user":{"login":"a"},"updated_at":"2026-11-01T10:00:00Z","labels":[{"name":"needs-human"}]},
 			{"number":4,"title":"a pr","html_url":"https://x/4","user":{"login":"a"},"updated_at":"2026-11-01T10:00:00Z","labels":[],"pull_request":{}}]`,
 	})
-	issues, err := c.OpenIssues(context.Background(), "o/r")
+	issues, _, err := c.OpenIssues(context.Background(), "o/r")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,14 +94,14 @@ func TestChecksIncludeCommitStatuses(t *testing.T) {
 		"/repos/o/r/commits/ccc/check-runs": `{"check_runs":[]}`,
 	}
 	c := testClient(t, routes)
-	if state, failing := c.checks(context.Background(), "o/r", "aaa"); state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"ci/external"}) {
+	if state, failing, _ := c.checks(context.Background(), "o/r", "aaa"); state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"ci/external"}) {
 		t.Errorf("aaa = %s %v", state, failing)
 	}
-	if state, _ := c.checks(context.Background(), "o/r", "bbb"); state != forge.ChecksPending {
+	if state, _, _ := c.checks(context.Background(), "o/r", "bbb"); state != forge.ChecksPending {
 		t.Errorf("bbb = %s", state)
 	}
 	// The status call for ccc returns 404: the state is unknown, not an error.
-	if state, _ := c.checks(context.Background(), "o/r", "ccc"); state != forge.ChecksUnknown {
+	if state, _, _ := c.checks(context.Background(), "o/r", "ccc"); state != forge.ChecksUnknown {
 		t.Errorf("ccc = %s", state)
 	}
 }
@@ -125,9 +125,9 @@ func TestListFollowsPages(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
-	issues, err := c.OpenIssues(context.Background(), "o/r")
-	if err != nil {
-		t.Fatal(err)
+	issues, truncated, err := c.OpenIssues(context.Background(), "o/r")
+	if err != nil || truncated {
+		t.Fatal(truncated, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -136,9 +136,85 @@ func TestListFollowsPages(t *testing.T) {
 	}
 }
 
+// pagedServer answers each request with the array of items n(path, page)
+// returns, put in place of every %s in wrap (e.g. `{"check_runs":%s}`), and
+// records each path?page it was asked for.
+func pagedServer(t *testing.T, n func(path, page string) (int, string), wrap string) (*Client, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		mu.Lock()
+		seen = append(seen, r.URL.Path+"?"+page)
+		mu.Unlock()
+		count, item := n(r.URL.Path, page)
+		w.Write([]byte(strings.ReplaceAll(wrap, "%s", "["+strings.TrimSuffix(strings.Repeat(item+",", count), ",")+"]")))
+	}))
+	t.Cleanup(srv.Close)
+	return &Client{BaseURL: srv.URL, HTTP: srv.Client()}, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen
+	}
+}
+
+func TestChecksFollowPages(t *testing.T) {
+	// A failing run on the second page of check runs must not be missed.
+	c, seen := pagedServer(t, func(path, page string) (int, string) {
+		switch {
+		case strings.HasSuffix(path, "/check-runs") && page == "1":
+			return pageSize, `{"name":"ok","status":"completed","conclusion":"success"}`
+		case strings.HasSuffix(path, "/check-runs") && page == "2":
+			return 1, `{"name":"late","status":"completed","conclusion":"failure"}`
+		}
+		return 0, ""
+	}, `{"check_runs":%s,"statuses":%s}`)
+	state, failing, truncated := c.checks(context.Background(), "o/r", "aaa")
+	if state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"late"}) || truncated {
+		t.Errorf("checks = %s %v truncated=%v", state, failing, truncated)
+	}
+	want := []string{"/repos/o/r/commits/aaa/check-runs?1", "/repos/o/r/commits/aaa/check-runs?2", "/repos/o/r/commits/aaa/status?1"}
+	if got := seen(); !reflect.DeepEqual(got, want) {
+		t.Errorf("requests = %v", got)
+	}
+}
+
+func TestStatusesFollowPages(t *testing.T) {
+	c, _ := pagedServer(t, func(path, page string) (int, string) {
+		switch {
+		case strings.HasSuffix(path, "/status") && page == "1":
+			return pageSize, `{"context":"ok","state":"success"}`
+		case strings.HasSuffix(path, "/status") && page == "2":
+			return 1, `{"context":"late","state":"failure"}`
+		}
+		return 0, ""
+	}, `{"statuses":%s}`)
+	if state, failing, truncated := c.checks(context.Background(), "o/r", "aaa"); state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"late"}) || truncated {
+		t.Errorf("checks = %s %v truncated=%v", state, failing, truncated)
+	}
+}
+
+func TestTruncatedAtCap(t *testing.T) {
+	// Every page is full, so reading stops at maxPages and says so.
+	full := func(string, string) (int, string) { return pageSize, `{"number":1}` }
+	c, seen := pagedServer(t, full, "%s")
+	issues, truncated, err := c.OpenIssues(context.Background(), "o/r")
+	if err != nil || !truncated || len(issues) != pageSize*maxPages || len(seen()) != maxPages {
+		t.Errorf("issues: %d items, truncated=%v, %d requests, err %v", len(issues), truncated, len(seen()), err)
+	}
+
+	c, _ = pagedServer(t, func(string, string) (int, string) {
+		return pageSize, `{"name":"x","status":"completed","conclusion":"success","context":"y","state":"success"}`
+	}, `{"check_runs":%s,"statuses":%s}`)
+	if _, _, truncated := c.checks(context.Background(), "o/r", "aaa"); !truncated {
+		t.Error("checks at the cap are not marked truncated")
+	}
+}
+
 func TestErrorIncludesStatus(t *testing.T) {
 	c := testClient(t, nil)
-	_, err := c.OpenIssues(context.Background(), "o/missing")
+	_, _, err := c.OpenIssues(context.Background(), "o/missing")
 	if err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("err = %v", err)
 	}

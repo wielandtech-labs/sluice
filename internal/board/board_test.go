@@ -15,17 +15,18 @@ import (
 )
 
 type fakeForge struct {
-	prs    []forge.PullRequest
-	issues []forge.Issue
-	err    error
+	prs             []forge.PullRequest
+	issues          []forge.Issue
+	issuesTruncated bool
+	err             error
 }
 
-func (f *fakeForge) OpenPullRequests(context.Context, string) ([]forge.PullRequest, error) {
-	return f.prs, f.err
+func (f *fakeForge) OpenPullRequests(context.Context, string) ([]forge.PullRequest, bool, error) {
+	return f.prs, false, f.err
 }
 
-func (f *fakeForge) OpenIssues(context.Context, string) ([]forge.Issue, error) {
-	return f.issues, f.err
+func (f *fakeForge) OpenIssues(context.Context, string) ([]forge.Issue, bool, error) {
+	return f.issues, f.issuesTruncated, f.err
 }
 
 func sample() *fakeForge {
@@ -132,6 +133,32 @@ func TestPages(t *testing.T) {
 	}
 	if rec := get(http.MethodPost, "/inbox"); rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("POST /inbox = %d, want 405", rec.Code)
+	}
+}
+
+func TestTruncatedProject(t *testing.T) {
+	f := sample()
+	b := New(f, []string{"o/r"}, "needs-human")
+	b.Refresh(context.Background())
+	h := b.Handler()
+	body := func(path string) string {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Body.String()
+	}
+	if p, _ := b.Project("o/r"); p.Truncated || strings.Contains(body("/"), ">truncated<") {
+		t.Error("complete project is marked truncated")
+	}
+
+	f.issuesTruncated = true
+	b.Refresh(context.Background())
+	if p, _ := b.Project("o/r"); !p.Truncated {
+		t.Error("project not marked truncated")
+	}
+	for _, path := range []string{"/", "/p/o/r"} {
+		if !strings.Contains(body(path), ">truncated<") {
+			t.Errorf("GET %s does not show truncated", path)
+		}
 	}
 }
 

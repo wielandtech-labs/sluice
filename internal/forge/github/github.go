@@ -62,24 +62,32 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// list reads every page of a JSON array endpoint.
-func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
+// list reads every page of a JSON array endpoint. truncated is true when
+// maxPages full pages were read, so more items may exist.
+func list[T any](ctx context.Context, c *Client, path string) (items []T, truncated bool, err error) {
+	return listOf(ctx, c, path, func(page *[]T) []T { return *page })
+}
+
+// listOf reads every page of an endpoint whose page type P holds its items
+// somewhere other than the top level, such as {"check_runs": [...]}.
+func listOf[P, T any](ctx context.Context, c *Client, path string, items func(*P) []T) ([]T, bool, error) {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
 	var all []T
 	for page := 1; page <= maxPages; page++ {
-		var items []T
-		if err := c.get(ctx, fmt.Sprintf("%s%sper_page=%d&page=%d", path, sep, pageSize, page), &items); err != nil {
-			return nil, err
+		var p P
+		if err := c.get(ctx, fmt.Sprintf("%s%sper_page=%d&page=%d", path, sep, pageSize, page), &p); err != nil {
+			return nil, false, err
 		}
-		all = append(all, items...)
-		if len(items) < pageSize {
-			break
+		got := items(&p)
+		all = append(all, got...)
+		if len(got) < pageSize {
+			return all, false, nil
 		}
 	}
-	return all, nil
+	return all, true, nil
 }
 
 type apiUser struct {
@@ -116,10 +124,12 @@ type apiReview struct {
 }
 
 type apiCombinedStatus struct {
-	Statuses []struct {
-		Context string `json:"context"`
-		State   string `json:"state"`
-	} `json:"statuses"`
+	Statuses []apiStatus `json:"statuses"`
+}
+
+type apiStatus struct {
+	Context string `json:"context"`
+	State   string `json:"state"`
 }
 
 type apiIssue struct {
@@ -135,14 +145,16 @@ type apiIssue struct {
 }
 
 // OpenPullRequests lists open pull requests with the check state of each head.
-func (c *Client) OpenPullRequests(ctx context.Context, repo string) ([]forge.PullRequest, error) {
-	pulls, err := list[apiPull](ctx, c, fmt.Sprintf("/repos/%s/pulls?state=open", repo))
+func (c *Client) OpenPullRequests(ctx context.Context, repo string) ([]forge.PullRequest, bool, error) {
+	pulls, truncated, err := list[apiPull](ctx, c, fmt.Sprintf("/repos/%s/pulls?state=open", repo))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := make([]forge.PullRequest, 0, len(pulls))
 	for _, p := range pulls {
-		state, failing := c.checks(ctx, repo, p.Head.SHA)
+		state, failing, checksTruncated := c.checks(ctx, repo, p.Head.SHA)
+		review, reviewsTruncated := c.review(ctx, repo, p.Number, p.Head.SHA)
+		truncated = truncated || checksTruncated || reviewsTruncated
 		out = append(out, forge.PullRequest{
 			Number:        p.Number,
 			Title:         p.Title,
@@ -153,21 +165,21 @@ func (c *Client) OpenPullRequests(ctx context.Context, repo string) ([]forge.Pul
 			UpdatedAt:     p.UpdatedAt,
 			Checks:        state,
 			FailingChecks: failing,
-			Review:        c.review(ctx, repo, p.Number, p.Head.SHA),
+			Review:        review,
 		})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 // review reads the reviews on one pull request. If they cannot be read the
 // state is unknown.
-func (c *Client) review(ctx context.Context, repo string, number int, headSHA string) forge.ReviewState {
-	reviews, err := list[apiReview](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, number))
+func (c *Client) review(ctx context.Context, repo string, number int, headSHA string) (forge.ReviewState, bool) {
+	reviews, truncated, err := list[apiReview](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, number))
 	if err != nil {
 		slog.Warn("reading reviews failed", "repo", repo, "pr", number, "err", err)
-		return forge.ReviewUnknown
+		return forge.ReviewUnknown, false
 	}
-	return summariseReviews(reviews, headSHA)
+	return summariseReviews(reviews, headSHA), truncated
 }
 
 // summariseReviews takes reviews in the order they were submitted. Only
@@ -207,33 +219,36 @@ func summariseReviews(reviews []apiReview, headSHA string) forge.ReviewState {
 // checks reads check runs and commit statuses for one commit. If either
 // cannot be read the state is unknown, so one bad commit or a token without
 // that permission does not hide the rest of the repository.
-func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState, []string) {
-	var runs apiCheckRuns
-	err := c.get(ctx, fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=%d", repo, sha, pageSize), &runs)
-	var combined apiCombinedStatus
+func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState, []string, bool) {
+	runs, runsTruncated, err := listOf(ctx, c, fmt.Sprintf("/repos/%s/commits/%s/check-runs", repo, sha),
+		func(p *apiCheckRuns) []apiCheckRun { return p.CheckRuns })
+	var statuses []apiStatus
+	statusesTruncated := false
 	if err == nil {
-		err = c.get(ctx, fmt.Sprintf("/repos/%s/commits/%s/status?per_page=%d", repo, sha, pageSize), &combined)
+		statuses, statusesTruncated, err = listOf(ctx, c, fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha),
+			func(p *apiCombinedStatus) []apiStatus { return p.Statuses })
 	}
 	if err != nil {
 		slog.Warn("reading checks failed", "repo", repo, "sha", sha, "err", err)
-		return forge.ChecksUnknown, nil
+		return forge.ChecksUnknown, nil, false
 	}
-	all := runs.CheckRuns
-	for _, s := range combined.Statuses {
+	all := runs
+	for _, s := range statuses {
 		run := apiCheckRun{Name: s.Context, Status: "completed", Conclusion: s.State}
 		if s.State == "pending" {
 			run.Status = "in_progress"
 		}
 		all = append(all, run)
 	}
-	return summarise(all)
+	state, failing := summarise(all)
+	return state, failing, runsTruncated || statusesTruncated
 }
 
 // OpenIssues lists open issues, leaving out pull requests.
-func (c *Client) OpenIssues(ctx context.Context, repo string) ([]forge.Issue, error) {
-	issues, err := list[apiIssue](ctx, c, fmt.Sprintf("/repos/%s/issues?state=open", repo))
+func (c *Client) OpenIssues(ctx context.Context, repo string) ([]forge.Issue, bool, error) {
+	issues, truncated, err := list[apiIssue](ctx, c, fmt.Sprintf("/repos/%s/issues?state=open", repo))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := make([]forge.Issue, 0, len(issues))
 	for _, i := range issues {
@@ -253,7 +268,7 @@ func (c *Client) OpenIssues(ctx context.Context, repo string) ([]forge.Issue, er
 			UpdatedAt: i.UpdatedAt,
 		})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 // summarise reduces check runs (and statuses mapped to them) to one state. Any failed run makes the commit

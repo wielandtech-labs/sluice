@@ -59,7 +59,10 @@ type Issue struct {
 }
 
 // Reader reads project state from a forge. repo is "owner/name".
+// truncated is true when a list hit the reader's cap, so the result may be
+// incomplete: for pull requests this includes the check runs, commit statuses
+// and reviews read for each one.
 type Reader interface {
-	OpenPullRequests(ctx context.Context, repo string) ([]PullRequest, error)
-	OpenIssues(ctx context.Context, repo string) ([]Issue, error)
+	OpenPullRequests(ctx context.Context, repo string) (prs []PullRequest, truncated bool, err error)
+	OpenIssues(ctx context.Context, repo string) (issues []Issue, truncated bool, err error)
 }
