@@ -119,6 +119,10 @@ Nothing an agent says about its own work counts as evidence.
 - The approval page is the only human-facing write endpoint. It requires a
   passkey (WebAuthn), shows the diff summary and evidence, and signs the SHA.
 - Notifications carry a link only, never an approve action or a bearer token.
+- The board shows private repository data and has no login of its own. It
+  listens on loopback by default and refuses a non-loopback address unless an
+  authenticating proxy's identity header is configured; requests without
+  that header are refused. See [Board authentication](board-auth.md).
 
 ### T11. Gate compromise
 
