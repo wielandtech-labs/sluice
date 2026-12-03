@@ -7,7 +7,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -206,5 +208,87 @@ func TestRateLimitedProject(t *testing.T) {
 	b.Refresh(context.Background())
 	if p, _ := b.Project("o/r"); !p.RateLimitedUntil.IsZero() || p.Err != "" {
 		t.Errorf("after recovery: until %v, err %q", p.RateLimitedUntil, p.Err)
+	}
+}
+
+// limitingForge rate limits one repo once the slow repos are mid-request,
+// and holds those requests until their context is cancelled.
+type limitingForge struct {
+	limited string
+	until   time.Time
+	slow    sync.WaitGroup // done once per slow repo that has started
+
+	mu       sync.Mutex
+	started  []string
+	canceled []string
+}
+
+func (f *limitingForge) OpenPullRequests(ctx context.Context, repo string) ([]forge.PullRequest, bool, error) {
+	f.mu.Lock()
+	f.started = append(f.started, repo)
+	f.mu.Unlock()
+	if repo == f.limited {
+		f.slow.Wait()
+		return nil, false, &forge.RateLimitError{Until: f.until}
+	}
+	if strings.HasPrefix(repo, "o/slow") {
+		f.slow.Done()
+		select {
+		case <-ctx.Done():
+			f.mu.Lock()
+			f.canceled = append(f.canceled, repo)
+			f.mu.Unlock()
+			return nil, false, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil, false, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func (f *limitingForge) OpenIssues(context.Context, string) ([]forge.Issue, bool, error) {
+	return nil, false, nil
+}
+
+func TestRateLimitStopsTheRestOfARefresh(t *testing.T) {
+	if refreshWorkers < 4 {
+		t.Fatal("this test needs the three slow repos and the limited one in flight at once")
+	}
+	until := time.Date(2026, 12, 2, 15, 4, 0, 0, time.UTC)
+	repos := []string{"o/slow1", "o/slow2", "o/slow3", "o/limited", "o/later1", "o/later2"}
+	f := &limitingForge{limited: "o/limited", until: until}
+	f.slow.Add(3)
+	b := New(f, repos, "needs-human")
+	b.Refresh(context.Background())
+
+	// Requests in flight are cancelled and repos not yet started never ask.
+	slices.Sort(f.canceled)
+	if want := []string{"o/slow1", "o/slow2", "o/slow3"}; !slices.Equal(f.canceled, want) {
+		t.Errorf("cancelled = %q, want %q", f.canceled, want)
+	}
+	for _, r := range f.started {
+		if strings.HasPrefix(r, "o/later") {
+			t.Errorf("%s asked the forge after the limit", r)
+		}
+	}
+	// Every repo that did not finish says it is rate limited, not cancelled.
+	for _, r := range repos {
+		if p, _ := b.Project(r); !p.RateLimitedUntil.Equal(until) {
+			t.Errorf("%s: rate limited until %v, err %q", r, p.RateLimitedUntil, p.Err)
+		}
+	}
+}
+
+func TestShutdownLeavesProjectsAlone(t *testing.T) {
+	f := sample()
+	b := New(f, []string{"o/r"}, "needs-human")
+	b.Refresh(context.Background())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.err = errors.New("must not be asked")
+	b.Refresh(ctx)
+	if p, _ := b.Project("o/r"); p.Err != "" || len(p.PRs) != 10 {
+		t.Errorf("after shutdown: err %q, %d PRs", p.Err, len(p.PRs))
 	}
 }

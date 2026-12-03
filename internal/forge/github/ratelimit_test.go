@@ -7,7 +7,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -236,5 +239,74 @@ func TestUndecodableBodyIsNotCached(t *testing.T) {
 	}
 	if got := s.requests()[1].Header.Get("If-None-Match"); got != "" {
 		t.Errorf("bad body was cached: If-None-Match %q", got)
+	}
+}
+
+func TestClosedAndMovedPullRequestsLeaveTheCache(t *testing.T) {
+	head, number := "aaa", "1"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"`+r.URL.Path+`"`)
+		switch {
+		case r.URL.Path == "/repos/o/r/pulls":
+			w.Write([]byte(`[{"number":` + number + `,"head":{"sha":"` + head + `"}}]`))
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			w.Write([]byte(`{"check_runs":[]}`))
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			w.Write([]byte(`{"statuses":[]}`))
+		default:
+			w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	// Another repository's commits are left alone.
+	c.store("/repos/o/other/commits/zzz/status?per_page=100&page=1", `"z"`, []byte(`{}`), time.Now())
+
+	read := func() {
+		t.Helper()
+		if _, _, err := c.OpenPullRequests(context.Background(), "o/r"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commits := func() []string {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		var keys []string
+		for k := range c.cache {
+			if strings.Contains(k, "/commits/") || strings.Contains(k, "/reviews") {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		return keys
+	}
+
+	read()
+	// Pull request 1 is pushed to and closed; pull request 2 is opened.
+	head, number = "bbb", "2"
+	read()
+	want := []string{
+		"/repos/o/other/commits/zzz/status?per_page=100&page=1",
+		"/repos/o/r/commits/bbb/check-runs?per_page=100&page=1",
+		"/repos/o/r/commits/bbb/status?per_page=100&page=1",
+		"/repos/o/r/pulls/2/reviews?per_page=100&page=1",
+	}
+	if got := commits(); !slices.Equal(got, want) {
+		t.Errorf("cached commit entries = %q, want %q", got, want)
+	}
+}
+
+func TestCancelledReadIsAnError(t *testing.T) {
+	// A read cancelled while reading checks must fail rather than report the
+	// pull request's checks and reviews as unknown.
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _, _ := scriptedClient(t,
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`[{"number":1,"head":{"sha":"aaa"}}]`))
+			cancel()
+		},
+	)
+	if prs, _, err := c.OpenPullRequests(ctx, "o/r"); !errors.Is(err, context.Canceled) {
+		t.Errorf("prs = %+v, err = %v", prs, err)
 	}
 }

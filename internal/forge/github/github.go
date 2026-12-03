@@ -295,7 +295,11 @@ func (c *Client) OpenPullRequests(ctx context.Context, repo string) ([]forge.Pul
 		return nil, false, err
 	}
 	out := make([]forge.PullRequest, 0, len(pulls))
+	heads := make(map[string]bool, len(pulls))
+	numbers := make(map[string]bool, len(pulls))
 	for _, p := range pulls {
+		heads[p.Head.SHA] = true
+		numbers[strconv.Itoa(p.Number)] = true
 		state, failing, checksTruncated, err := c.checks(ctx, repo, p.Head.SHA)
 		if err != nil {
 			return nil, false, err
@@ -318,15 +322,37 @@ func (c *Client) OpenPullRequests(ctx context.Context, repo string) ([]forge.Pul
 			Review:        review,
 		})
 	}
+	c.forgetClosed(repo, heads, numbers)
 	return out, truncated, nil
 }
 
+// forgetClosed drops cached check runs and statuses of repo's commits that
+// are no longer the head of an open pull request, and cached reviews of pull
+// requests that are no longer open. Those URLs would never be read again
+// after a push, merge or close.
+func (c *Client) forgetClosed(repo string, heads, numbers map[string]bool) {
+	commits, pulls := "/repos/"+repo+"/commits/", "/repos/"+repo+"/pulls/"
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.cache {
+		if rest, ok := strings.CutPrefix(k, commits); ok {
+			if sha, _, _ := strings.Cut(rest, "/"); !heads[sha] {
+				delete(c.cache, k)
+			}
+		} else if rest, ok := strings.CutPrefix(k, pulls); ok {
+			if n, _, _ := strings.Cut(rest, "/"); !numbers[n] {
+				delete(c.cache, k)
+			}
+		}
+	}
+}
+
 // review reads the reviews on one pull request. If they cannot be read the
-// state is unknown; only a rate limit is returned as an error.
+// state is unknown; only a fatal error is returned.
 func (c *Client) review(ctx context.Context, repo string, number int, headSHA string) (forge.ReviewState, bool, error) {
 	reviews, truncated, err := list[apiReview](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, number))
 	if err != nil {
-		if rateLimit(err) {
+		if fatal(err) {
 			return "", false, err
 		}
 		slog.Warn("reading reviews failed", "repo", repo, "pr", number, "err", err)
@@ -338,6 +364,13 @@ func (c *Client) review(ctx context.Context, repo string, number int, headSHA st
 func rateLimit(err error) bool {
 	_, ok := errors.AsType[*forge.RateLimitError](err)
 	return ok
+}
+
+// fatal reports whether err from reading one pull request's checks or
+// reviews must fail the whole read rather than leave that state unknown: a
+// rate limit, or a cancelled read.
+func fatal(err error) bool {
+	return rateLimit(err) || errors.Is(err, context.Canceled)
 }
 
 // summariseReviews takes reviews in the order they were submitted. Only
@@ -376,8 +409,8 @@ func summariseReviews(reviews []apiReview, headSHA string) forge.ReviewState {
 
 // checks reads check runs and commit statuses for one commit. If either
 // cannot be read the state is unknown, so one bad commit or a token without
-// that permission does not hide the rest of the repository. Only a rate limit
-// is returned as an error, so the caller keeps its last good data.
+// that permission does not hide the rest of the repository. Only a fatal
+// error is returned, so the caller keeps its last good data.
 func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState, []string, bool, error) {
 	runs, runsTruncated, err := listOf(ctx, c, fmt.Sprintf("/repos/%s/commits/%s/check-runs", repo, sha),
 		func(p *apiCheckRuns) []apiCheckRun { return p.CheckRuns })
@@ -388,7 +421,7 @@ func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState
 			func(p *apiCombinedStatus) []apiStatus { return p.Statuses })
 	}
 	if err != nil {
-		if rateLimit(err) {
+		if fatal(err) {
 			return "", nil, false, err
 		}
 		slog.Warn("reading checks failed", "repo", repo, "sha", sha, "err", err)
