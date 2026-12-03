@@ -19,8 +19,12 @@ SLUICE_GITHUB_TOKEN=... bin/sluice-board -repos owner/a,owner/b
 ```
 
 Open http://127.0.0.1:8080. The token needs read access to the listed
-repositories and can be left unset for public ones. The board has no
-authentication, so keep it on loopback or behind an authenticating proxy.
+repositories and can be left unset for public ones, but set it anyway: GitHub
+allows 60 requests an hour without one, and only answers to authenticated
+requests are free when nothing changed (the board re-reads with ETags). When
+the forge rate limits, the board stops asking until the reset time and says so
+on each project. The board has no authentication, so keep it on loopback or
+behind an authenticating proxy.
 
 ## Design
 

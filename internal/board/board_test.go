@@ -174,3 +174,37 @@ func TestAgo(t *testing.T) {
 		}
 	}
 }
+
+func TestRateLimitedProject(t *testing.T) {
+	f := sample()
+	b := New(f, []string{"o/r"}, "needs-human")
+	b.Refresh(context.Background())
+
+	until := time.Date(2026, 12, 2, 15, 4, 0, 0, time.UTC)
+	f.err = &forge.RateLimitError{Until: until}
+	b.Refresh(context.Background())
+
+	p, _ := b.Project("o/r")
+	if !p.RateLimitedUntil.Equal(until) || len(p.PRs) != 10 || p.FetchedAt.IsZero() {
+		t.Errorf("project = rate limited until %v, %d PRs, fetched %v", p.RateLimitedUntil, len(p.PRs), p.FetchedAt)
+	}
+	h := b.Handler()
+	body := func(path string) string {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Body.String()
+	}
+	if got := body("/p/o/r"); !strings.Contains(got, "Rate limited by the forge until Dec 2 15:04 UTC, showing older data") {
+		t.Errorf("project page does not say it is rate limited:\n%s", got)
+	}
+	if got := body("/"); !strings.Contains(got, ">rate limited<") {
+		t.Error("index does not say the project is rate limited")
+	}
+
+	// The next successful refresh clears it.
+	f.err = nil
+	b.Refresh(context.Background())
+	if p, _ := b.Project("o/r"); !p.RateLimitedUntil.IsZero() || p.Err != "" {
+		t.Errorf("after recovery: until %v, err %q", p.RateLimitedUntil, p.Err)
+	}
+}
