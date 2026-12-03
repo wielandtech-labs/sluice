@@ -78,26 +78,46 @@ func (b *Board) Run(ctx context.Context, interval time.Duration) {
 const refreshWorkers = 4
 
 // Refresh fetches every repo once. A failed repo keeps its previous data and
-// records the error.
+// records the error. The first rate limit ends the refresh: requests still in
+// flight are cancelled and repos not yet read are not asked, since more
+// requests during a secondary limit can lengthen it.
 func (b *Board) Refresh(ctx context.Context) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, refreshWorkers)
 	for _, repo := range b.repos {
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			b.refreshRepo(ctx, repo)
+			b.refreshRepo(ctx, cancel, repo)
 		})
 	}
 	wg.Wait()
 }
 
-func (b *Board) refreshRepo(ctx context.Context, repo string) {
-	prs, prsTruncated, err := b.forge.OpenPullRequests(ctx, repo)
-	var issues []forge.Issue
-	issuesTruncated := false
+// refreshRepo reads one repo. A rate limit cancels ctx with the limit as its
+// cause; a repo skipped or cancelled because of it records that limit.
+func (b *Board) refreshRepo(ctx context.Context, cancel context.CancelCauseFunc, repo string) {
+	var (
+		prs                           []forge.PullRequest
+		issues                        []forge.Issue
+		prsTruncated, issuesTruncated bool
+	)
+	err := context.Cause(ctx)
+	if err != nil && !rateLimit(err) {
+		return // shutting down; leave the project as it was
+	}
+	if err == nil {
+		prs, prsTruncated, err = b.forge.OpenPullRequests(ctx, repo)
+	}
 	if err == nil {
 		issues, issuesTruncated, err = b.forge.OpenIssues(ctx, repo)
+	}
+	if rateLimit(err) {
+		cancel(err)
+	} else if cause := context.Cause(ctx); errors.Is(err, context.Canceled) && rateLimit(cause) {
+		err = cause
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -117,6 +137,11 @@ func (b *Board) refreshRepo(ctx context.Context, repo string) {
 		p = Project{Repo: repo, PRs: prs, Issues: issues, FetchedAt: time.Now(), Truncated: prsTruncated || issuesTruncated}
 	}
 	b.projects[repo] = p
+}
+
+func rateLimit(err error) bool {
+	_, ok := errors.AsType[*forge.RateLimitError](err)
+	return ok
 }
 
 // Projects returns all projects in configured order.
