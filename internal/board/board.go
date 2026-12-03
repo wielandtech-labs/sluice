@@ -5,6 +5,7 @@ package board
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sort"
@@ -23,6 +24,9 @@ type Project struct {
 	FetchedAt time.Time // zero until the first successful fetch
 	Err       string    // last fetch error; PRs and Issues are then stale
 	Truncated bool      // a list hit the forge reader's cap, so PRs, Issues or checks may be incomplete
+	// RateLimitedUntil is set when the last fetch failed because the forge
+	// is rate limiting; nothing is asked of it again before then.
+	RateLimitedUntil time.Time
 }
 
 // InboxItem is something waiting on a human.
@@ -99,8 +103,16 @@ func (b *Board) refreshRepo(ctx context.Context, repo string) {
 	defer b.mu.Unlock()
 	p := b.projects[repo]
 	if err != nil {
+		was := p.RateLimitedUntil
 		p.Err = err.Error()
-		slog.Warn("refresh failed", "repo", repo, "err", err)
+		p.RateLimitedUntil = time.Time{}
+		if rl, ok := errors.AsType[*forge.RateLimitError](err); ok {
+			p.RateLimitedUntil = rl.Until
+		}
+		// While blocked every tick fails the same way; log each limit once.
+		if p.RateLimitedUntil.IsZero() || !p.RateLimitedUntil.Equal(was) {
+			slog.Warn("refresh failed", "repo", repo, "err", err)
+		}
 	} else {
 		p = Project{Repo: repo, PRs: prs, Issues: issues, FetchedAt: time.Now(), Truncated: prsTruncated || issuesTruncated}
 	}

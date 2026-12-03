@@ -6,12 +6,15 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wielandtech-labs/sluice/pkg/forge"
@@ -23,11 +26,37 @@ const (
 	maxPages = 10
 )
 
+// Unchanged responses are cached by URL and re-read with If-None-Match, so a
+// 304 costs no rate limit. Entries unused for cacheTTL are dropped, checked at
+// most every cacheSweep.
+const (
+	cacheTTL   = 24 * time.Hour
+	cacheSweep = time.Hour
+)
+
+// secondaryBackoff is how long to wait after a secondary rate limit that names
+// no retry time; GitHub asks for at least a minute.
+const secondaryBackoff = time.Minute
+
 // Client reads from GitHub. Token may be empty for public repositories.
+// It is safe for concurrent use.
 type Client struct {
 	BaseURL string // e.g. https://api.github.com, no trailing slash
 	Token   string
 	HTTP    *http.Client
+
+	now func() time.Time // nil means time.Now
+
+	mu           sync.Mutex
+	cache        map[string]*cached
+	swept        time.Time
+	blockedUntil time.Time
+}
+
+type cached struct {
+	etag string
+	body []byte
+	used time.Time
 }
 
 // New returns a client for github.com.
@@ -39,7 +68,23 @@ func New(token string) *Client {
 	}
 }
 
+func (c *Client) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
 func (c *Client) get(ctx context.Context, path string, out any) error {
+	now := c.clock()
+	c.mu.Lock()
+	until := c.blockedUntil
+	entry := c.cache[path]
+	c.mu.Unlock()
+	if now.Before(until) {
+		return &forge.RateLimitError{Until: until}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
 	if err != nil {
 		return err
@@ -50,16 +95,115 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	if entry != nil {
+		req.Header.Set("If-None-Match", entry.etag)
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("GET %s: %s: %s", path, resp.Status, strings.TrimSpace(string(body)))
+
+	switch {
+	case resp.StatusCode == http.StatusNotModified && entry != nil:
+		c.exhausted(resp.Header, now)
+		c.mu.Lock()
+		entry.used = now
+		c.mu.Unlock()
+		return json.Unmarshal(entry.body, out)
+	case resp.StatusCode == http.StatusOK:
+		c.exhausted(resp.Header, now)
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(body, out); err != nil {
+			return err
+		}
+		if etag := resp.Header.Get("ETag"); etag != "" {
+			c.store(path, etag, body, now)
+		}
+		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if until, ok := rateLimitedUntil(resp, body, now); ok {
+		c.block(until)
+		return &forge.RateLimitError{Until: until}
+	}
+	return fmt.Errorf("GET %s: %s: %s", path, resp.Status, strings.TrimSpace(string(body)))
+}
+
+// store caches body under path and drops entries that have gone unused.
+func (c *Client) store(path, etag string, body []byte, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cache == nil {
+		c.cache = map[string]*cached{}
+	}
+	c.cache[path] = &cached{etag: etag, body: body, used: now}
+	if now.Sub(c.swept) < cacheSweep {
+		return
+	}
+	c.swept = now
+	for k, e := range c.cache {
+		if now.Sub(e.used) > cacheTTL {
+			delete(c.cache, k)
+		}
+	}
+}
+
+func (c *Client) block(until time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if until.After(c.blockedUntil) {
+		c.blockedUntil = until
+	}
+}
+
+// exhausted blocks further requests until the reset when a successful
+// response used the last request of the window.
+func (c *Client) exhausted(h http.Header, now time.Time) {
+	if h.Get("X-RateLimit-Remaining") != "0" {
+		return
+	}
+	if reset, ok := unixHeader(h, "X-RateLimit-Reset"); ok && reset.After(now) {
+		c.block(reset)
+	}
+}
+
+// rateLimitedUntil reports whether resp is a primary or secondary rate limit
+// response and when to try again. A 403 that is not about rate limits, such
+// as a missing permission, is not one.
+func rateLimitedUntil(resp *http.Response, body []byte, now time.Time) (time.Time, bool) {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return time.Time{}, false
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != "" {
+		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+			return now.Add(time.Duration(secs) * time.Second), true
+		}
+		if t, err := http.ParseTime(ra); err == nil && t.After(now) {
+			return t, true
+		}
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if reset, ok := unixHeader(resp.Header, "X-RateLimit-Reset"); ok && reset.After(now) {
+			return reset, true
+		}
+		return now.Add(secondaryBackoff), true
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || strings.Contains(strings.ToLower(string(body)), "rate limit") {
+		return now.Add(secondaryBackoff), true
+	}
+	return time.Time{}, false
+}
+
+func unixHeader(h http.Header, name string) (time.Time, bool) {
+	n, err := strconv.ParseInt(h.Get(name), 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(n, 0), true
 }
 
 // list reads every page of a JSON array endpoint. truncated is true when
@@ -152,8 +296,14 @@ func (c *Client) OpenPullRequests(ctx context.Context, repo string) ([]forge.Pul
 	}
 	out := make([]forge.PullRequest, 0, len(pulls))
 	for _, p := range pulls {
-		state, failing, checksTruncated := c.checks(ctx, repo, p.Head.SHA)
-		review, reviewsTruncated := c.review(ctx, repo, p.Number, p.Head.SHA)
+		state, failing, checksTruncated, err := c.checks(ctx, repo, p.Head.SHA)
+		if err != nil {
+			return nil, false, err
+		}
+		review, reviewsTruncated, err := c.review(ctx, repo, p.Number, p.Head.SHA)
+		if err != nil {
+			return nil, false, err
+		}
 		truncated = truncated || checksTruncated || reviewsTruncated
 		out = append(out, forge.PullRequest{
 			Number:        p.Number,
@@ -172,14 +322,22 @@ func (c *Client) OpenPullRequests(ctx context.Context, repo string) ([]forge.Pul
 }
 
 // review reads the reviews on one pull request. If they cannot be read the
-// state is unknown.
-func (c *Client) review(ctx context.Context, repo string, number int, headSHA string) (forge.ReviewState, bool) {
+// state is unknown; only a rate limit is returned as an error.
+func (c *Client) review(ctx context.Context, repo string, number int, headSHA string) (forge.ReviewState, bool, error) {
 	reviews, truncated, err := list[apiReview](ctx, c, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, number))
 	if err != nil {
+		if rateLimit(err) {
+			return "", false, err
+		}
 		slog.Warn("reading reviews failed", "repo", repo, "pr", number, "err", err)
-		return forge.ReviewUnknown, false
+		return forge.ReviewUnknown, false, nil
 	}
-	return summariseReviews(reviews, headSHA), truncated
+	return summariseReviews(reviews, headSHA), truncated, nil
+}
+
+func rateLimit(err error) bool {
+	_, ok := errors.AsType[*forge.RateLimitError](err)
+	return ok
 }
 
 // summariseReviews takes reviews in the order they were submitted. Only
@@ -218,8 +376,9 @@ func summariseReviews(reviews []apiReview, headSHA string) forge.ReviewState {
 
 // checks reads check runs and commit statuses for one commit. If either
 // cannot be read the state is unknown, so one bad commit or a token without
-// that permission does not hide the rest of the repository.
-func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState, []string, bool) {
+// that permission does not hide the rest of the repository. Only a rate limit
+// is returned as an error, so the caller keeps its last good data.
+func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState, []string, bool, error) {
 	runs, runsTruncated, err := listOf(ctx, c, fmt.Sprintf("/repos/%s/commits/%s/check-runs", repo, sha),
 		func(p *apiCheckRuns) []apiCheckRun { return p.CheckRuns })
 	var statuses []apiStatus
@@ -229,8 +388,11 @@ func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState
 			func(p *apiCombinedStatus) []apiStatus { return p.Statuses })
 	}
 	if err != nil {
+		if rateLimit(err) {
+			return "", nil, false, err
+		}
 		slog.Warn("reading checks failed", "repo", repo, "sha", sha, "err", err)
-		return forge.ChecksUnknown, nil, false
+		return forge.ChecksUnknown, nil, false, nil
 	}
 	all := runs
 	for _, s := range statuses {
@@ -241,7 +403,7 @@ func (c *Client) checks(ctx context.Context, repo, sha string) (forge.CheckState
 		all = append(all, run)
 	}
 	state, failing := summarise(all)
-	return state, failing, runsTruncated || statusesTruncated
+	return state, failing, runsTruncated || statusesTruncated, nil
 }
 
 // OpenIssues lists open issues, leaving out pull requests.

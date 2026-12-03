@@ -9,6 +9,16 @@ import (
 	"time"
 )
 
+// RateLimitError means the forge refused requests until Until. A reader that
+// returns it does not ask the forge again before then.
+type RateLimitError struct {
+	Until time.Time
+}
+
+func (e *RateLimitError) Error() string {
+	return "rate limited by the forge until " + e.Until.UTC().Format(time.RFC3339)
+}
+
 // CheckState summarises all check runs and commit statuses on a commit.
 type CheckState string
 
@@ -61,7 +71,8 @@ type Issue struct {
 // Reader reads project state from a forge. repo is "owner/name".
 // truncated is true when a list hit the reader's cap, so the result may be
 // incomplete: for pull requests this includes the check runs, commit statuses
-// and reviews read for each one.
+// and reviews read for each one. While the forge is rate limiting, both
+// return a *RateLimitError.
 type Reader interface {
 	OpenPullRequests(ctx context.Context, repo string) (prs []PullRequest, truncated bool, err error)
 	OpenIssues(ctx context.Context, repo string) (issues []Issue, truncated bool, err error)

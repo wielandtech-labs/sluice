@@ -21,5 +21,5 @@
 </body>
 </html>
 {{define "checks"}}<span class="badge {{.Checks}}"{{if .FailingChecks}} title="{{range $i, $c := .FailingChecks}}{{if $i}}, {{end}}{{$c}}{{end}}"{{end}}>{{.Checks}}</span>{{end}}
-{{define "stale"}}{{if .Err}}<p class="error">Refresh failed, showing older data: {{.Err}}</p>{{end}}{{end}}
+{{define "stale"}}{{if not .RateLimitedUntil.IsZero}}<p class="error">Rate limited by the forge until {{.RateLimitedUntil.UTC.Format "Jan 2 15:04 MST"}}, {{if .FetchedAt.IsZero}}nothing read yet{{else}}showing older data{{end}}.</p>{{else if .Err}}<p class="error">Refresh failed, showing older data: {{.Err}}</p>{{end}}{{end}}
 {{define "truncated"}}<span class="badge pending" title="A list hit the forge read cap, so counts and check states may be incomplete">truncated</span>{{end}}

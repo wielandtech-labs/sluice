@@ -94,14 +94,14 @@ func TestChecksIncludeCommitStatuses(t *testing.T) {
 		"/repos/o/r/commits/ccc/check-runs": `{"check_runs":[]}`,
 	}
 	c := testClient(t, routes)
-	if state, failing, _ := c.checks(context.Background(), "o/r", "aaa"); state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"ci/external"}) {
+	if state, failing, _, _ := c.checks(context.Background(), "o/r", "aaa"); state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"ci/external"}) {
 		t.Errorf("aaa = %s %v", state, failing)
 	}
-	if state, _, _ := c.checks(context.Background(), "o/r", "bbb"); state != forge.ChecksPending {
+	if state, _, _, _ := c.checks(context.Background(), "o/r", "bbb"); state != forge.ChecksPending {
 		t.Errorf("bbb = %s", state)
 	}
 	// The status call for ccc returns 404: the state is unknown, not an error.
-	if state, _, _ := c.checks(context.Background(), "o/r", "ccc"); state != forge.ChecksUnknown {
+	if state, _, _, _ := c.checks(context.Background(), "o/r", "ccc"); state != forge.ChecksUnknown {
 		t.Errorf("ccc = %s", state)
 	}
 }
@@ -170,7 +170,7 @@ func TestChecksFollowPages(t *testing.T) {
 		}
 		return 0, ""
 	}, `{"check_runs":%s,"statuses":%s}`)
-	state, failing, truncated := c.checks(context.Background(), "o/r", "aaa")
+	state, failing, truncated, _ := c.checks(context.Background(), "o/r", "aaa")
 	if state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"late"}) || truncated {
 		t.Errorf("checks = %s %v truncated=%v", state, failing, truncated)
 	}
@@ -190,7 +190,7 @@ func TestStatusesFollowPages(t *testing.T) {
 		}
 		return 0, ""
 	}, `{"statuses":%s}`)
-	if state, failing, truncated := c.checks(context.Background(), "o/r", "aaa"); state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"late"}) || truncated {
+	if state, failing, truncated, _ := c.checks(context.Background(), "o/r", "aaa"); state != forge.ChecksFailing || !reflect.DeepEqual(failing, []string{"late"}) || truncated {
 		t.Errorf("checks = %s %v truncated=%v", state, failing, truncated)
 	}
 }
@@ -207,7 +207,7 @@ func TestTruncatedAtCap(t *testing.T) {
 	c, _ = pagedServer(t, func(string, string) (int, string) {
 		return pageSize, `{"name":"x","status":"completed","conclusion":"success","context":"y","state":"success"}`
 	}, `{"check_runs":%s,"statuses":%s}`)
-	if _, _, truncated := c.checks(context.Background(), "o/r", "aaa"); !truncated {
+	if _, _, truncated, _ := c.checks(context.Background(), "o/r", "aaa"); !truncated {
 		t.Error("checks at the cap are not marked truncated")
 	}
 }
